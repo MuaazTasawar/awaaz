@@ -2,16 +2,15 @@
 
 use crate::{
     error::{AppError, Result},
-    i18n::{self, Lang},
+    i18n::{self, inventory as inv, Lang},
     models::{
-        pending_action::{
-            Action, PendingAction, STATUS_CANCELLED, STATUS_CONFIRMED,
-        },
+        pending_action::{Action, PendingAction, STATUS_CANCELLED, STATUS_CONFIRMED},
         task::Task,
         user::User,
     },
     nlp::pakistan_today,
     services::{
+        inventory,
         ledger::{self, NewEntry},
         onboarding::{self, AddEmployeeOutcome},
         tasks,
@@ -105,6 +104,58 @@ async fn execute(
             ))
         }
 
+        Action::Trade {
+            kind,
+            amount_paisa,
+            on_credit,
+            party_name,
+            description,
+            item,
+            ..
+        } => {
+            let trade = inventory::record_trade(
+                &state.db,
+                user,
+                NewEntry {
+                    kind,
+                    amount_paisa,
+                    on_credit,
+                    party_name,
+                    description,
+                    transcript: Some(pending.transcript.clone()),
+                    occurred_on: today,
+                },
+                &item,
+            )
+            .await?;
+
+            let recorded = &trade.recorded;
+            let money_part = i18n::recorded(
+                lang,
+                kind,
+                amount_paisa,
+                recorded.transaction.on_credit,
+                recorded
+                    .party
+                    .as_ref()
+                    .map(|p| (p.name.as_str(), p.balance_paisa)),
+                recorded.cash_balance_paisa,
+            );
+            Ok(format!(
+                "{money_part}\n{}",
+                inv::stock_line(lang, &trade.product)
+            ))
+        }
+
+        Action::AdjustStock { mode, item, .. } => {
+            let adjusted = inventory::apply_adjustment(&state.db, user, mode, &item).await?;
+            Ok(format!(
+                "{}\n{}",
+                inv::stock_updated(lang),
+                inv::stock_line(lang, &adjusted.product)
+            ))
+        }
+
         Action::Assign {
             assignee_id,
             assignee_name,
@@ -174,10 +225,8 @@ async fn execute(
         Action::AddEmployee { name, phone } => {
             match onboarding::add_employee(&state.db, user, &name, &phone).await? {
                 AddEmployeeOutcome::Created(employee) => {
-                    let welcome = i18n::welcome(
-                        Lang::from_code(&employee.language),
-                        &employee.name,
-                    );
+                    let welcome =
+                        i18n::welcome(Lang::from_code(&employee.language), &employee.name);
                     if let Err(e) = state.whatsapp.send_text(&employee.phone, &welcome).await {
                         tracing::warn!(error = %e, "could not send the welcome message");
                     }

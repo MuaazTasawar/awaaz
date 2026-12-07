@@ -4,7 +4,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Language codes the bot can speak: Urdu, Punjabi, Pashto, Sindhi, English.
-pub const SUPPORTED_LANGUAGES: [&str; 5] = ["ur", "pa", "ps", "sd", "en"];
+pub const SUPPORTED_LANGUAGES: [&str; 8] = ["ur", "pa", "ps", "sd", "en", "hi", "skr", "bal"];
 
 pub fn is_supported_language(code: &str) -> bool {
     SUPPORTED_LANGUAGES.contains(&code)

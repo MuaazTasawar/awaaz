@@ -182,6 +182,7 @@ fn language_code(name: &str) -> Option<&'static str> {
         "sindhi" | "sd" => Some("sd"),
         "english" | "en" => Some("en"),
         "hindi" | "hi" => Some("hi"),
+        "persian" | "farsi" | "fa" => Some("fa"),
         _ => None,
     }
 }

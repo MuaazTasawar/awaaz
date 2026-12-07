@@ -2,21 +2,23 @@
 //!
 //!   who is it?  ->  voice to text  ->  is it an answer to my last question?
 //!   ->  understand the command  ->  check permissions  ->  ask for missing details
-//!   ->  match names to real people  ->  read back and wait for Yes  ->  (confirm.rs saves it)
+//!   ->  match names to real people and products  ->  read back and wait for Yes
+//!   ->  (confirm.rs saves it)
 
 use crate::{
     error::{AppError, Result},
     handlers::confirm,
-    i18n::{self, Lang},
+    i18n::{self, inventory as inv, Lang},
     models::{
         business::is_supported_language,
         party::PartyMatch,
-        pending_action::{Action, PendingAction, PendingState, STATUS_CANCELLED},
+        pending_action::{Action, ItemLine, PendingAction, PendingState, STATUS_CANCELLED},
+        product::ProductMatch,
         user::User,
     },
-    nlp::{pakistan_today, Command, ParseContext, ParsedCommand},
+    nlp::{intent::StockMode, pakistan_today, Command, ParseContext, ParsedCommand},
     services::{
-        ledger, onboarding, reports,
+        inventory, ledger, onboarding, reports,
         tasks::{self, AssigneeMatch},
     },
     state::AppState,
@@ -36,6 +38,7 @@ pub async fn handle_message(state: AppState, msg: IncomingMessage) -> Result<()>
     };
 
     state.whatsapp.mark_read(&msg.id).await.ok();
+    crate::scheduler::touch_user_activity(&state.db, user.id).await.ok();
 
     if let Err(e) = process(&state, &user, &msg).await {
         let lang = Lang::from_code(&user.language);
@@ -213,11 +216,13 @@ async fn interpret(
         .map(|u| u.name)
         .collect();
     let party_names = ledger::known_party_names(&state.db, user.business_id).await?;
+    let product_names = inventory::known_product_names(&state.db, user.business_id).await?;
 
     let ctx = ParseContext {
         today: pakistan_today(),
         employee_names,
         party_names,
+        product_names,
     };
 
     let parsed = state.parser.parse(transcript, &ctx).await?;
@@ -234,7 +239,7 @@ async fn settle_language(
     detected: Option<&str>,
 ) -> Result<Lang> {
     if let (Some(spoken), Some(heard)) = (parsed.language.as_deref(), detected) {
-        if spoken == heard && spoken != user.language && is_supported_language(spoken) {
+        if i18n::more::languages_agree(spoken, heard) && spoken != user.language && is_supported_language(spoken) {
             User::set_language(&state.db, user.id, spoken).await?;
             return Ok(Lang::from_code(spoken));
         }
@@ -242,14 +247,15 @@ async fn settle_language(
     Ok(Lang::from_code(&user.language))
 }
 
-/// Commands only the owner may give. Employees can finish and list their own tasks,
-/// ask for help and change their language.
+/// Commands only the owner may give. Employees can finish and list their own tasks, look at
+/// the stock, ask for help and change their language.
 fn owner_only(command: &Command) -> bool {
     matches!(
         command,
         Command::RecordTransaction { .. }
             | Command::AssignTask { .. }
             | Command::AddEmployee { .. }
+            | Command::AdjustStock { .. }
             | Command::QuerySummary { .. }
             | Command::QueryBalance
             | Command::QueryParty { .. }
@@ -275,6 +281,7 @@ async fn dispatch(
 
     let amount_paisa = command.amount_paisa();
     let due_date = command.due_date();
+    let item_qty = command.item_quantity();
     let today = pakistan_today();
 
     match command {
@@ -318,6 +325,26 @@ async fn dispatch(
                 PartyMatch::NotFound => reply(state, user, &i18n::party_unknown(lang, &name)).await,
             }
         }
+
+        Command::QueryStock { item } => match item {
+            None => {
+                let list = inventory::list_stock(&state.db, user.business_id).await?;
+                reply(state, user, &inv::stock_list(lang, &list)).await
+            }
+            Some(name) => match inventory::resolve_product(&state.db, user.business_id, &name).await? {
+                ProductMatch::One(product) => {
+                    reply(state, user, &inv::stock_line(lang, &product)).await
+                }
+                ProductMatch::Many(list) => {
+                    let names: Vec<String> = list.into_iter().map(|p| p.name).collect();
+                    let question = i18n::choose_one(lang, &names);
+                    ask_again(state, user, lang, &question, transcript, attempts).await
+                }
+                ProductMatch::NotFound => {
+                    reply(state, user, &inv::product_unknown(lang, &name)).await
+                }
+            },
+        },
 
         Command::QueryTasks { assignee_name } => {
             let filter = match resolve_filter(
@@ -366,15 +393,79 @@ async fn dispatch(
                 }
             }
 
-            let action = Action::Record {
-                kind,
-                amount_paisa,
-                on_credit: ledger::effective_on_credit(kind, on_credit),
-                party_name: canonical,
-                new_party,
-                description,
+            // Goods: match the spoken item to a product (or a new one) and check its unit.
+            let item = match item_qty {
+                None => None,
+                Some((spoken, base_unit, quantity_milli)) => {
+                    match resolve_item(
+                        state,
+                        user,
+                        lang,
+                        &spoken,
+                        base_unit,
+                        quantity_milli,
+                        transcript,
+                        attempts,
+                    )
+                    .await?
+                    {
+                        ItemStep::Ready { line, .. } => Some(line),
+                        ItemStep::Replied => return Ok(()),
+                    }
+                }
+            };
+
+            let on_credit = ledger::effective_on_credit(kind, on_credit);
+            let action = match item {
+                Some(item) => Action::Trade {
+                    kind,
+                    amount_paisa,
+                    on_credit,
+                    party_name: canonical,
+                    new_party,
+                    description,
+                    item,
+                },
+                None => Action::Record {
+                    kind,
+                    amount_paisa,
+                    on_credit,
+                    party_name: canonical,
+                    new_party,
+                    description,
+                },
             };
             ask_confirmation(state, user, lang, action, transcript).await
+        }
+
+        Command::AdjustStock { mode, .. } => {
+            let Some((spoken, base_unit, quantity_milli)) = item_qty else {
+                return reply(state, user, &i18n::didnt_understand(lang)).await;
+            };
+            let mode = mode.unwrap_or(StockMode::Add);
+
+            match resolve_item(
+                state,
+                user,
+                lang,
+                &spoken,
+                base_unit,
+                quantity_milli,
+                transcript,
+                attempts,
+            )
+            .await?
+            {
+                ItemStep::Replied => Ok(()),
+                ItemStep::Ready { line, current_milli } => {
+                    let action = Action::AdjustStock {
+                        mode,
+                        item: line,
+                        current_milli,
+                    };
+                    ask_confirmation(state, user, lang, action, transcript).await
+                }
+            }
         }
 
         Command::AssignTask {
@@ -467,6 +558,73 @@ async fn dispatch(
             let action = Action::AddEmployee { name, phone };
             ask_confirmation(state, user, lang, action, transcript).await
         }
+    }
+}
+
+/// Result of matching a spoken item to a product.
+enum ItemStep {
+    /// The item line is ready. `current_milli` is the stock before this change for an existing product.
+    Ready {
+        line: ItemLine,
+        current_milli: Option<i64>,
+    },
+    /// A reply was already sent (unit clash, or a "which one?" question).
+    Replied,
+}
+
+fn tidy_name(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Match a spoken item to a product of this business. An existing product keeps its stored
+/// spelling and its unit; a name that matches nothing becomes a new product.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_item(
+    state: &AppState,
+    user: &User,
+    lang: Lang,
+    spoken: &str,
+    base_unit: &str,
+    quantity_milli: i64,
+    transcript: &str,
+    attempts: u8,
+) -> Result<ItemStep> {
+    match inventory::resolve_product(&state.db, user.business_id, spoken).await? {
+        ProductMatch::One(product) => {
+            if product.unit != base_unit {
+                reply(
+                    state,
+                    user,
+                    &inv::unit_mismatch(lang, &product.name, &product.unit),
+                )
+                .await?;
+                return Ok(ItemStep::Replied);
+            }
+            Ok(ItemStep::Ready {
+                current_milli: Some(product.stock_milli),
+                line: ItemLine {
+                    name: product.name,
+                    new_item: false,
+                    quantity_milli,
+                    unit: base_unit.to_string(),
+                },
+            })
+        }
+        ProductMatch::Many(list) => {
+            let names: Vec<String> = list.into_iter().map(|p| p.name).collect();
+            let question = i18n::choose_one(lang, &names);
+            ask_again(state, user, lang, &question, transcript, attempts).await?;
+            Ok(ItemStep::Replied)
+        }
+        ProductMatch::NotFound => Ok(ItemStep::Ready {
+            current_milli: None,
+            line: ItemLine {
+                name: tidy_name(spoken),
+                new_item: true,
+                quantity_milli,
+                unit: base_unit.to_string(),
+            },
+        }),
     }
 }
 
@@ -575,13 +733,17 @@ mod tests {
     use crate::nlp::{Period, TxKind};
 
     #[test]
-    fn only_owners_may_use_money_and_staff_commands() {
+    fn only_owners_may_use_money_stock_and_staff_commands() {
         let record = Command::RecordTransaction {
             kind: TxKind::Sale,
             amount: Some(100.0),
             on_credit: false,
             party_name: None,
             description: None,
+            item: None,
+            quantity: None,
+            unit: None,
+            unit_price: None,
         };
         assert!(owner_only(&record));
         assert!(owner_only(&Command::QueryBalance));
@@ -592,8 +754,15 @@ mod tests {
             name: None,
             phone: None
         }));
+        assert!(owner_only(&Command::AdjustStock {
+            item: None,
+            quantity: None,
+            unit: None,
+            mode: None
+        }));
 
         assert!(!owner_only(&Command::Help));
+        assert!(!owner_only(&Command::QueryStock { item: None }));
         assert!(!owner_only(&Command::CompleteTask {
             task_hint: None,
             assignee_name: None
@@ -613,5 +782,10 @@ mod tests {
         let kept = keep_tail(&long);
         assert_eq!(kept.chars().count(), MAX_TRANSCRIPT_KEEP);
         assert!(kept.ends_with("END"));
+    }
+
+    #[test]
+    fn tidies_spoken_item_names() {
+        assert_eq!(tidy_name("  Basmati   Rice "), "Basmati Rice");
     }
 }

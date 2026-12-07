@@ -1,0 +1,8 @@
+# Never send secrets, build output or history into the image.
+target
+.git
+.env
+outbox.txt
+*.log
+.vscode
+.idea

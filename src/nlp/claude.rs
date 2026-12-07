@@ -149,7 +149,7 @@ fn tool_definition() -> Value {
             "properties": {
                 "spoken_language": {
                     "type": "string",
-                    "enum": ["ur", "pa", "ps", "sd", "en"],
+                    "enum": ["ur", "pa", "ps", "sd", "en", "hi", "skr", "bal"],
                     "description": "Main language the speaker used."
                 },
                 "intent": {
@@ -157,7 +157,7 @@ fn tool_definition() -> Value {
                     "enum": [
                         "record_transaction", "assign_task", "complete_task", "add_employee",
                         "query_summary", "query_balance", "query_party", "query_tasks",
-                        "set_language", "help", "unclear"
+                        "set_language", "adjust_stock", "query_stock", "help", "unclear"
                     ]
                 },
                 "kind": {
@@ -178,10 +178,10 @@ fn tool_definition() -> Value {
                 "period": { "type": "string", "enum": ["today", "week", "month"] },
                 "language": {
                     "type": "string",
-                    "enum": ["ur", "pa", "ps", "sd", "en"],
+                    "enum": ["ur", "pa", "ps", "sd", "en", "hi", "skr", "bal"],
                     "description": "Only for set_language: the language to switch the bot to."
                 },
-                "reason": { "type": "string", "description": "Only for unclear, in English." }
+                "item": { "type": "string", "description": "Goods bought or sold for stock; not running costs." }, "quantity": { "type": "number", "description": "How many units, plain number." }, "unit": { "type": "string", "description": "kg, gram, litre, ml, piece, dozen, packet, box, bag, carton, bottle, maund or meter." }, "unit_price": { "type": "number", "description": "Rupees for ONE of the same unit as quantity." }, "mode": { "type": "string", "enum": ["add", "set", "remove"], "description": "Only for adjust_stock." }, "reason": { "type": "string", "description": "Only for unclear, in English." }
             },
             "required": ["intent", "spoken_language"]
         }
@@ -206,6 +206,7 @@ mod tests {
             today: NaiveDate::from_ymd_opt(2026, 11, 22).unwrap(),
             employee_names: vec![],
             party_names: vec![],
+            product_names: vec![],
         }
     }
 

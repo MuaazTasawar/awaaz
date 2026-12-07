@@ -90,7 +90,7 @@ pub fn effective_on_credit(kind: TxKind, on_credit: bool) -> bool {
     on_credit && matches!(kind, TxKind::Sale | TxKind::Expense)
 }
 
-fn validate_entry(entry: &NewEntry) -> Result<()> {
+pub(crate) fn validate_entry(entry: &NewEntry) -> Result<()> {
     let max_paisa = (MAX_AMOUNT_PKR * 100.0) as i64;
     if entry.amount_paisa <= 0 || entry.amount_paisa > max_paisa {
         return Err(AppError::BadRequest("invalid amount".to_string()));

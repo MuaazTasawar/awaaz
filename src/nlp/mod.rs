@@ -4,7 +4,7 @@ pub mod openai_compat;
 pub mod prompt;
 
 pub use claude::ClaudeClient;
-pub use intent::{rupees_to_paisa, Command, Missing, ParsedCommand, Period, TxKind};
+pub use intent::{rupees_to_paisa, Command, Missing, ParsedCommand, Period, StockMode, TxKind};
 pub use openai_compat::OpenAiCompatClient;
 
 use async_trait::async_trait;
@@ -19,6 +19,8 @@ pub struct ParseContext {
     pub today: NaiveDate,
     pub employee_names: Vec<String>,
     pub party_names: Vec<String>,
+    /// Products already in stock, so spoken item names are matched to the stored spelling.
+    pub product_names: Vec<String>,
 }
 
 /// Turns a transcript into one structured command.

@@ -12,15 +12,24 @@ use crate::{
 
 const MAX_ATTEMPTS: u64 = 3;
 
-/// Intent parser for any OpenAI-style `/chat/completions` endpoint: Groq, Google Gemini
-/// (OpenAI-compatible mode), OpenRouter, Ollama, OpenAI itself.
-/// It asks for a JSON object, which every one of those supports, instead of tool calls,
+/// Intent parser for any OpenAI-style `/chat/completions` endpoint: OpenAI itself, Groq,
+/// Google Gemini (OpenAI-compatible mode), OpenRouter, Ollama.
+/// It asks for a JSON object, which all of those support, instead of tool calls,
 /// which smaller free models handle less reliably.
 pub struct OpenAiCompatClient {
     http: Client,
     url: String,
     api_key: String,
     model: String,
+    /// True for api.openai.com, which wants `max_completion_tokens` (the old `max_tokens`
+    /// is refused by its newer models).
+    openai_style: bool,
+}
+
+/// OpenAI's reasoning models (gpt-5 family, o-series) refuse a custom temperature.
+fn is_reasoning_model(model: &str) -> bool {
+    let m = model.to_lowercase();
+    m.starts_with("gpt-5") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4")
 }
 
 impl OpenAiCompatClient {
@@ -35,20 +44,31 @@ impl OpenAiCompatClient {
             url: format!("{}/chat/completions", config.nlp_base_url),
             api_key: config.nlp_api_key.clone(),
             model: config.nlp_model.clone(),
+            openai_style: config.nlp_base_url.contains("api.openai.com"),
         }
     }
 
     fn request_body(&self, transcript: &str, ctx: &ParseContext, json_mode: bool) -> Value {
         let mut body = json!({
             "model": self.model,
-            "temperature": 0,
-            // Generous, because some free models "think" before answering and that uses tokens too.
-            "max_tokens": 1500,
             "messages": [
                 { "role": "system", "content": prompt::system_prompt_json(ctx) },
                 { "role": "user", "content": prompt::user_prompt(transcript) }
             ]
         });
+
+        if self.openai_style {
+            // Generous, because reasoning models count their hidden thinking against this limit.
+            body["max_completion_tokens"] = json!(3000);
+            if !is_reasoning_model(&self.model) {
+                body["temperature"] = json!(0);
+            }
+        } else {
+            // Groq, Gemini, Ollama and friends. Generous, because some free models "think" first.
+            body["max_tokens"] = json!(1500);
+            body["temperature"] = json!(0);
+        }
+
         if json_mode {
             body["response_format"] = json!({ "type": "json_object" });
         }
@@ -148,13 +168,18 @@ mod tests {
     use crate::nlp::Command;
     use chrono::NaiveDate;
 
-    fn client() -> OpenAiCompatClient {
+    fn client_for(base_url: &str, model: &str) -> OpenAiCompatClient {
         OpenAiCompatClient {
             http: Client::new(),
-            url: "http://localhost/v1/chat/completions".to_string(),
+            url: format!("{base_url}/chat/completions"),
             api_key: "test-key".to_string(),
-            model: "test-model".to_string(),
+            model: model.to_string(),
+            openai_style: base_url.contains("api.openai.com"),
         }
+    }
+
+    fn client() -> OpenAiCompatClient {
+        client_for("http://localhost/v1", "test-model")
     }
 
     fn ctx() -> ParseContext {
@@ -162,6 +187,7 @@ mod tests {
             today: NaiveDate::from_ymd_opt(2026, 11, 22).unwrap(),
             employee_names: vec![],
             party_names: vec![],
+            product_names: vec![],
         }
     }
 
@@ -185,6 +211,44 @@ mod tests {
     fn fallback_request_has_no_response_format() {
         let body = client().request_body("salam", &ctx(), false);
         assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn other_providers_keep_max_tokens_and_temperature() {
+        let body = client_for("https://api.groq.com/openai/v1", "openai/gpt-oss-120b")
+            .request_body("salam", &ctx(), true);
+        assert_eq!(body["max_tokens"], 1500);
+        assert_eq!(body["temperature"], 0);
+        assert!(body.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn openai_uses_max_completion_tokens() {
+        let body = client_for("https://api.openai.com/v1", "gpt-4o-mini")
+            .request_body("salam", &ctx(), true);
+        assert_eq!(body["max_completion_tokens"], 3000);
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["temperature"], 0);
+    }
+
+    #[test]
+    fn openai_reasoning_models_get_no_temperature() {
+        for model in ["gpt-5", "gpt-5-mini", "o3", "o4-mini"] {
+            let body = client_for("https://api.openai.com/v1", model)
+                .request_body("salam", &ctx(), true);
+            assert!(body.get("temperature").is_none(), "{model}");
+            assert!(body.get("max_tokens").is_none(), "{model}");
+            assert_eq!(body["max_completion_tokens"], 3000, "{model}");
+        }
+    }
+
+    #[test]
+    fn recognizes_reasoning_models() {
+        assert!(is_reasoning_model("gpt-5.1"));
+        assert!(is_reasoning_model("O3-mini"));
+        assert!(!is_reasoning_model("gpt-4o-mini"));
+        assert!(!is_reasoning_model("gpt-4.1"));
+        assert!(!is_reasoning_model("openai/gpt-oss-120b"));
     }
 
     #[test]

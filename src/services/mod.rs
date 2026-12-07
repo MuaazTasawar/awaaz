@@ -1,3 +1,4 @@
+pub mod inventory;
 pub mod ledger;
 pub mod onboarding;
 pub mod reports;

@@ -2,7 +2,11 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::models::{business::is_supported_language, user::normalize_phone};
+use crate::models::{
+    business::is_supported_language,
+    product::{to_base_milli, unit_spec},
+    user::normalize_phone,
+};
 
 /// Largest amount we accept in one entry (PKR). Guards against mis-heard numbers.
 pub const MAX_AMOUNT_PKR: f64 = 100_000_000_000.0;
@@ -12,6 +16,8 @@ pub const MAX_AMOUNT_PKR: f64 = 100_000_000_000.0;
 ///   expense          cash expense, or bought on credit when on_credit is true
 ///   payment_received a customer paid us money they owed
 ///   payment_made     we paid money we owed a supplier
+/// A sale or an expense that names an item also moves stock: a sale takes goods out, an
+/// expense with an item is a purchase of goods and brings them in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TxKind {
@@ -96,12 +102,25 @@ pub enum Period {
     Month,
 }
 
+/// How a manual stock change is meant.
+///   add     new goods arrived ("add 20 kilo sugar")
+///   set     the owner states how much there is now ("sugar stock is 50 kilo", "sugar is finished" = 0)
+///   remove  damaged or lost goods
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StockMode {
+    Set,
+    Add,
+    Remove,
+}
+
 /// The single command a voice note boils down to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "intent", rename_all = "snake_case")]
 pub enum Command {
     RecordTransaction {
         kind: TxKind,
+        /// Total money. May be empty when a quantity and a unit price are given.
         #[serde(default, deserialize_with = "de_amount")]
         amount: Option<f64>,
         #[serde(default, deserialize_with = "de_bool")]
@@ -110,6 +129,16 @@ pub enum Command {
         party_name: Option<String>,
         #[serde(default)]
         description: Option<String>,
+        /// The goods sold or bought for stock. Empty for running costs and payments.
+        #[serde(default)]
+        item: Option<String>,
+        #[serde(default, deserialize_with = "de_amount")]
+        quantity: Option<f64>,
+        #[serde(default)]
+        unit: Option<String>,
+        /// Price of ONE of the same unit as `quantity`.
+        #[serde(default, deserialize_with = "de_amount")]
+        unit_price: Option<f64>,
     },
     AssignTask {
         #[serde(default)]
@@ -131,6 +160,21 @@ pub enum Command {
         name: Option<String>,
         #[serde(default)]
         phone: Option<String>,
+    },
+    AdjustStock {
+        #[serde(default)]
+        item: Option<String>,
+        #[serde(default, deserialize_with = "de_amount")]
+        quantity: Option<f64>,
+        #[serde(default)]
+        unit: Option<String>,
+        #[serde(default, deserialize_with = "de_mode")]
+        mode: Option<StockMode>,
+    },
+    QueryStock {
+        /// Empty means "show all my stock".
+        #[serde(default)]
+        item: Option<String>,
     },
     QuerySummary {
         #[serde(default)]
@@ -166,6 +210,9 @@ pub enum Missing {
     EmployeeName,
     EmployeePhone,
     Language,
+    Item,
+    Quantity,
+    Unit,
 }
 
 /// A command plus the language the person was speaking.
@@ -227,13 +274,36 @@ impl Command {
                 on_credit,
                 party_name,
                 description,
-            } => Command::RecordTransaction {
-                kind,
-                amount,
-                on_credit,
-                party_name: clean(party_name),
-                description: clean(description),
-            },
+                item,
+                quantity,
+                unit,
+                unit_price,
+            } => {
+                // Goods only apply to sales and purchases, never to payments, and a quantity
+                // without an item is dropped (petrol or rent should not ask "which item?").
+                let item = if matches!(kind, TxKind::Sale | TxKind::Expense) {
+                    clean(item)
+                } else {
+                    None
+                };
+                let (quantity, unit, unit_price) = if item.is_some() {
+                    (quantity, clean(unit), unit_price)
+                } else {
+                    (None, None, None)
+                };
+
+                Command::RecordTransaction {
+                    kind,
+                    amount,
+                    on_credit,
+                    party_name: clean(party_name),
+                    description: clean(description),
+                    item,
+                    quantity,
+                    unit,
+                    unit_price,
+                }
+            }
             Command::AssignTask {
                 assignee_name,
                 title,
@@ -256,6 +326,18 @@ impl Command {
                     .map(|p| normalize_phone(&p))
                     .filter(|p| !p.is_empty()),
             },
+            Command::AdjustStock {
+                item,
+                quantity,
+                unit,
+                mode,
+            } => Command::AdjustStock {
+                item: clean(item),
+                quantity,
+                unit: clean(unit),
+                mode,
+            },
+            Command::QueryStock { item } => Command::QueryStock { item: clean(item) },
             Command::QueryParty { party_name } => Command::QueryParty {
                 party_name: clean(party_name),
             },
@@ -277,6 +359,7 @@ impl Command {
                 | Command::AssignTask { .. }
                 | Command::CompleteTask { .. }
                 | Command::AddEmployee { .. }
+                | Command::AdjustStock { .. }
         )
     }
 
@@ -285,12 +368,26 @@ impl Command {
         match self {
             Command::RecordTransaction {
                 kind,
-                amount,
                 on_credit,
                 party_name,
+                item,
+                quantity,
+                unit,
                 ..
             } => {
-                if (*amount).and_then(rupees_to_paisa).is_none() {
+                if item.is_some() {
+                    let wanted = (*quantity).filter(|q| q.is_finite() && *q > 0.0);
+                    let Some(q) = wanted else {
+                        return Some(Missing::Quantity);
+                    };
+                    let Some(spec) = unit.as_deref().and_then(unit_spec) else {
+                        return Some(Missing::Unit);
+                    };
+                    if !matches!(to_base_milli(q, &spec), Some(m) if m > 0) {
+                        return Some(Missing::Quantity);
+                    }
+                }
+                if self.amount_paisa().is_none() {
                     return Some(Missing::Amount);
                 }
                 let needs_party =
@@ -299,6 +396,29 @@ impl Command {
                     return Some(Missing::PartyName);
                 }
                 None
+            }
+            Command::AdjustStock {
+                item,
+                quantity,
+                unit,
+                mode,
+            } => {
+                if item.is_none() {
+                    return Some(Missing::Item);
+                }
+                let Some(q) = (*quantity).filter(|q| q.is_finite() && *q >= 0.0) else {
+                    return Some(Missing::Quantity);
+                };
+                let Some(spec) = unit.as_deref().and_then(unit_spec) else {
+                    return Some(Missing::Unit);
+                };
+                let recount = matches!(mode, Some(StockMode::Set));
+                match to_base_milli(q, &spec) {
+                    None => Some(Missing::Quantity),
+                    // Adding or removing nothing makes no sense; a recount to zero does.
+                    Some(0) if !recount => Some(Missing::Quantity),
+                    Some(_) => None,
+                }
             }
             Command::AssignTask {
                 assignee_name,
@@ -354,12 +474,53 @@ impl Command {
         }
     }
 
-    /// Amount in paisa for a transaction command (None for anything else or an invalid amount).
+    /// Total money of a transaction command in paisa. When a quantity and a price per unit are
+    /// given, the total is worked out here (quantity times price), never taken from the model,
+    /// which can slip on arithmetic. Otherwise the spoken total is used.
     pub fn amount_paisa(&self) -> Option<i64> {
         match self {
-            Command::RecordTransaction { amount, .. } => (*amount).and_then(rupees_to_paisa),
+            Command::RecordTransaction {
+                amount,
+                item,
+                quantity,
+                unit_price,
+                ..
+            } => {
+                if item.is_some() {
+                    if let (Some(q), Some(p)) = (*quantity, *unit_price) {
+                        if let Some(total) = trade_total_paisa(q, p) {
+                            return Some(total);
+                        }
+                    }
+                }
+                (*amount).and_then(rupees_to_paisa)
+            }
             _ => None,
         }
+    }
+
+    /// (item name, base unit, quantity in thousandths of the base unit) for a command that
+    /// names an item with a valid quantity and unit: "500 gram" of sugar is ("sugar", "kg", 500).
+    pub fn item_quantity(&self) -> Option<(String, &'static str, i64)> {
+        let (item, quantity, unit) = match self {
+            Command::RecordTransaction {
+                item,
+                quantity,
+                unit,
+                ..
+            } => (item, quantity, unit),
+            Command::AdjustStock {
+                item,
+                quantity,
+                unit,
+                ..
+            } => (item, quantity, unit),
+            _ => return None,
+        };
+        let name = item.as_deref()?;
+        let spec = unit.as_deref().and_then(unit_spec)?;
+        let milli = to_base_milli((*quantity)?, &spec)?;
+        Some((name.to_string(), spec.base, milli))
     }
 
     /// Due date of a task command, if one was spoken and is a valid date.
@@ -385,6 +546,14 @@ pub fn rupees_to_paisa(rupees: f64) -> Option<i64> {
     } else {
         None
     }
+}
+
+/// Quantity times price per unit, in paisa: 10 kg at Rs 180 is 180_000.
+pub fn trade_total_paisa(quantity: f64, unit_price: f64) -> Option<i64> {
+    if !quantity.is_finite() || !unit_price.is_finite() || quantity <= 0.0 || unit_price <= 0.0 {
+        return None;
+    }
+    rupees_to_paisa(quantity * unit_price)
 }
 
 /// A valid Pakistani mobile number after normalization: 92 followed by 10 digits.
@@ -425,6 +594,24 @@ where
     })
 }
 
+/// Accept the stock modes and their usual synonyms; anything else is None.
+fn de_mode<'de, D>(deserializer: D) -> Result<Option<StockMode>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::String(s)) => match s.trim().to_lowercase().as_str() {
+            "set" | "count" | "recount" | "replace" | "absolute" | "total" => Some(StockMode::Set),
+            "add" | "increase" | "in" | "restock" | "plus" | "received" => Some(StockMode::Add),
+            "remove" | "decrease" | "out" | "reduce" | "minus" | "writeoff" | "write_off"
+            | "damaged" | "wastage" => Some(StockMode::Remove),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +631,10 @@ mod tests {
                 on_credit: true,
                 party_name: Some("Ali".to_string()),
                 description: Some("cloth".to_string()),
+                item: None,
+                quantity: None,
+                unit: None,
+                unit_price: None,
             }
         );
         assert_eq!(parsed.command.missing_info(), None);
@@ -546,10 +737,24 @@ mod tests {
             on_credit: false,
             party_name: Some("Supplier".to_string()),
             description: None,
+            item: None,
+            quantity: None,
+            unit: None,
+            unit_price: None,
         };
         let value = serde_json::to_value(&tx).unwrap();
         let back: Command = serde_json::from_value(value).unwrap();
         assert_eq!(tx, back);
+
+        let stock = Command::AdjustStock {
+            item: Some("Sugar".to_string()),
+            quantity: Some(50.0),
+            unit: Some("kg".to_string()),
+            mode: Some(StockMode::Add),
+        };
+        let value = serde_json::to_value(&stock).unwrap();
+        let back: Command = serde_json::from_value(value).unwrap();
+        assert_eq!(stock, back);
     }
 
     #[test]
@@ -599,5 +804,169 @@ mod tests {
             r#"{"intent":"add_employee","name":"Bilal","phone":"123"}"#,
         );
         assert_eq!(bad.command.missing_info(), Some(Missing::EmployeePhone));
+    }
+
+    // ---------- inventory ----------
+
+    #[test]
+    fn the_assignment_example_ten_kilo_sugar_at_180() {
+        let parsed = ParsedCommand::from_json_text(
+            r#"{"spoken_language":"ur","intent":"record_transaction","kind":"sale","amount":null,
+                "on_credit":false,"item":"Sugar","quantity":10,"unit":"kilo","unit_price":180}"#,
+        );
+        assert_eq!(parsed.command.missing_info(), None);
+        // 10 kg at Rs 180 is Rs 1,800.
+        assert_eq!(parsed.command.amount_paisa(), Some(180_000));
+        assert_eq!(
+            parsed.command.item_quantity(),
+            Some(("Sugar".to_string(), "kg", 10_000))
+        );
+    }
+
+    #[test]
+    fn a_spoken_total_works_without_a_rate() {
+        let parsed = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"sale","amount":1800,
+                "item":"Sugar","quantity":10,"unit":"kg"}"#,
+        );
+        assert_eq!(parsed.command.missing_info(), None);
+        assert_eq!(parsed.command.amount_paisa(), Some(180_000));
+    }
+
+    #[test]
+    fn quantity_times_rate_beats_a_wrong_total() {
+        // The model slipped on the arithmetic; our own multiplication decides.
+        let parsed = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"sale","amount":999,
+                "item":"Soap","quantity":2,"unit":"piece","unit_price":50}"#,
+        );
+        assert_eq!(parsed.command.amount_paisa(), Some(10_000));
+    }
+
+    #[test]
+    fn grams_and_dozens_become_base_units() {
+        let grams = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"sale","item":"Sugar","quantity":500,
+                "unit":"gram","unit_price":0.18}"#,
+        );
+        assert_eq!(
+            grams.command.item_quantity(),
+            Some(("Sugar".to_string(), "kg", 500))
+        );
+        assert_eq!(grams.command.amount_paisa(), Some(9_000));
+
+        let eggs = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"expense","item":"Eggs","quantity":2,
+                "unit":"dozen","unit_price":300}"#,
+        );
+        assert_eq!(
+            eggs.command.item_quantity(),
+            Some(("Eggs".to_string(), "piece", 24_000))
+        );
+    }
+
+    #[test]
+    fn goods_without_a_quantity_or_unit_ask_for_it() {
+        let no_quantity = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"sale","item":"Sugar","quantity":null,
+                "unit":"kg","unit_price":180}"#,
+        );
+        assert_eq!(no_quantity.command.missing_info(), Some(Missing::Quantity));
+
+        let no_unit = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"sale","item":"Sugar","quantity":10,
+                "unit":null,"unit_price":180}"#,
+        );
+        assert_eq!(no_unit.command.missing_info(), Some(Missing::Unit));
+
+        let strange_unit = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"sale","item":"Sugar","quantity":10,
+                "unit":"furlong","unit_price":180}"#,
+        );
+        assert_eq!(strange_unit.command.missing_info(), Some(Missing::Unit));
+
+        let no_money = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"sale","item":"Sugar","quantity":10,
+                "unit":"kg"}"#,
+        );
+        assert_eq!(no_money.command.missing_info(), Some(Missing::Amount));
+    }
+
+    #[test]
+    fn goods_are_dropped_where_they_make_no_sense() {
+        // A payment never carries goods.
+        let payment = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"payment_received","amount":500,
+                "party_name":"Ali","item":"Sugar","quantity":5,"unit":"kg"}"#,
+        );
+        assert_eq!(payment.command.missing_info(), None);
+        assert_eq!(payment.command.item_quantity(), None);
+
+        // A quantity without an item is dropped, so petrol does not ask "which item?".
+        let petrol = ParsedCommand::from_json_text(
+            r#"{"intent":"record_transaction","kind":"expense","amount":300,
+                "item":null,"quantity":5,"unit":"litre"}"#,
+        );
+        assert_eq!(petrol.command.missing_info(), None);
+        assert_eq!(petrol.command.item_quantity(), None);
+    }
+
+    #[test]
+    fn stock_changes_have_modes_and_validate_their_numbers() {
+        let add = ParsedCommand::from_json_text(
+            r#"{"intent":"adjust_stock","item":"Sugar","quantity":50,"unit":"kg","mode":"increase"}"#,
+        );
+        assert_eq!(add.command.missing_info(), None);
+        assert!(add.command.requires_confirmation());
+        match &add.command {
+            Command::AdjustStock { mode, .. } => assert_eq!(*mode, Some(StockMode::Add)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // "Sugar is finished" is a recount to zero, which is allowed.
+        let finished = ParsedCommand::from_json_text(
+            r#"{"intent":"adjust_stock","item":"Sugar","quantity":0,"unit":"kg","mode":"set"}"#,
+        );
+        assert_eq!(finished.command.missing_info(), None);
+
+        // Adding nothing is not allowed.
+        let nothing = ParsedCommand::from_json_text(
+            r#"{"intent":"adjust_stock","item":"Sugar","quantity":0,"unit":"kg","mode":"add"}"#,
+        );
+        assert_eq!(nothing.command.missing_info(), Some(Missing::Quantity));
+
+        let no_item = ParsedCommand::from_json_text(
+            r#"{"intent":"adjust_stock","quantity":5,"unit":"kg","mode":"add"}"#,
+        );
+        assert_eq!(no_item.command.missing_info(), Some(Missing::Item));
+
+        let no_quantity = ParsedCommand::from_json_text(
+            r#"{"intent":"adjust_stock","item":"Sugar","unit":"kg","mode":"add"}"#,
+        );
+        assert_eq!(no_quantity.command.missing_info(), Some(Missing::Quantity));
+
+        let odd_mode = ParsedCommand::from_json_text(
+            r#"{"intent":"adjust_stock","item":"Sugar","quantity":5,"unit":"kg","mode":"banana"}"#,
+        );
+        match &odd_mode.command {
+            Command::AdjustStock { mode, .. } => assert_eq!(*mode, None),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stock_questions_need_no_confirmation() {
+        let one = ParsedCommand::from_json_text(r#"{"intent":"query_stock","item":" Sugar "}"#);
+        assert_eq!(
+            one.command,
+            Command::QueryStock {
+                item: Some("Sugar".to_string())
+            }
+        );
+        assert!(!one.command.requires_confirmation());
+
+        let all = ParsedCommand::from_json_text(r#"{"intent":"query_stock","item":null}"#);
+        assert_eq!(all.command, Command::QueryStock { item: None });
+        assert_eq!(all.command.missing_info(), None);
     }
 }

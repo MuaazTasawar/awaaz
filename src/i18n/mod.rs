@@ -3,6 +3,9 @@
 //! translation by editing one line. Replies are short "label: value" lines, which read
 //! the same way in every language.
 
+pub mod inventory;
+pub mod more;
+
 use chrono::NaiveDate;
 
 use crate::{
@@ -21,18 +24,32 @@ pub enum Lang {
     Ps,
     Sd,
     En,
+    Hi,
+    /// Saraiki. Balochi speakers are answered in Urdu (see i18n::more).
+    Sk,
 }
 
-pub const ALL_LANGS: [Lang; 5] = [Lang::Ur, Lang::Pa, Lang::Ps, Lang::Sd, Lang::En];
+pub const ALL_LANGS: [Lang; 7] = [
+    Lang::Ur,
+    Lang::Pa,
+    Lang::Ps,
+    Lang::Sd,
+    Lang::En,
+    Lang::Hi,
+    Lang::Sk,
+];
 
 impl Lang {
-    /// Unknown codes fall back to Urdu, the most widely understood language.
+    /// Unknown codes fall back to Urdu, the most widely understood language. Balochi ("bal")
+    /// also gets Urdu, which Balochi speakers read.
     pub fn from_code(code: &str) -> Lang {
         match code {
             "pa" => Lang::Pa,
             "ps" => Lang::Ps,
             "sd" => Lang::Sd,
             "en" => Lang::En,
+            "hi" => Lang::Hi,
+            "skr" => Lang::Sk,
             _ => Lang::Ur,
         }
     }
@@ -44,6 +61,8 @@ impl Lang {
             Lang::Ps => "ps",
             Lang::Sd => "sd",
             Lang::En => "en",
+            Lang::Hi => "hi",
+            Lang::Sk => "skr",
         }
     }
 
@@ -54,6 +73,8 @@ impl Lang {
             Lang::Ps => &PS,
             Lang::Sd => &SD,
             Lang::En => &EN,
+            Lang::Hi => &more::HI,
+            Lang::Sk => &more::SKR,
         }
     }
 }
@@ -670,6 +691,9 @@ pub fn ask(l: Lang, missing: Missing) -> String {
         Missing::EmployeeName => w.ask_emp_name,
         Missing::EmployeePhone => w.ask_emp_phone,
         Missing::Language => w.ask_language,
+        Missing::Item => inventory::words(l).ask_item,
+        Missing::Quantity => inventory::words(l).ask_quantity,
+        Missing::Unit => inventory::words(l).ask_unit,
     };
     text.to_string()
 }
@@ -737,6 +761,38 @@ pub fn confirm_text(l: Lang, action: &Action) -> String {
             "{}: {}\n{}: {}\n\n{}",
             w.task, title, w.assignee, assignee_name, w.complete_q
         ),
+        Action::Trade {
+            kind,
+            amount_paisa,
+            on_credit,
+            party_name,
+            new_party,
+            description,
+            item,
+        } => {
+            let mut lines = vec![format!(
+                "{}{}",
+                kind_label(w, *kind),
+                credit_tag(w, *on_credit)
+            )];
+            lines.extend(inventory::item_lines(l, item, *amount_paisa));
+            lines.push(format!("{}: {}", w.amount, money(l, *amount_paisa)));
+            if let Some(name) = party_name {
+                let mark = if *new_party { " 🆕" } else { "" };
+                lines.push(format!("{}: {}{}", w.name, name, mark));
+            }
+            if let Some(text) = description {
+                lines.push(format!("{}: {}", w.detail, text));
+            }
+            lines.push(String::new());
+            lines.push(w.save_q.to_string());
+            lines.join("\n")
+        }
+        Action::AdjustStock {
+            mode,
+            item,
+            current_milli,
+        } => inventory::adjust_confirm_text(l, *mode, item, *current_milli, w.save_q),
         Action::AddEmployee { name, phone } => format!(
             "{}: {}\n{}: {}\n\n{}",
             w.name, name, w.phone, phone, w.add_emp_q
@@ -913,7 +969,7 @@ fn normalized_set(words: &[&str]) -> Vec<String> {
 pub fn parse_yes_no(text: &str) -> Option<bool> {
     // "ji" is a polite particle: "haan ji" is yes, "nahin ji" is no, and "ji" alone is yes.
     // The Urdu and Sindhi spellings both normalize to the same letters.
-    const POLITE_WORDS: &[&str] = &["ji", "jee", "\u{062C}\u{06CC}"];
+    const POLITE_WORDS: &[&str] = &["ji", "jee", "\u{062C}\u{06CC}", "जी"];
 
     let normalized = normalize_party_name(text);
     let cleaned: String = normalized
@@ -921,7 +977,8 @@ pub fn parse_yes_no(text: &str) -> Option<bool> {
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
 
-    let fillers = normalized_set(FILLER_WORDS);
+    let mut fillers = normalized_set(FILLER_WORDS);
+    fillers.extend(normalized_set(more::EXTRA_FILLER));
     let polite = normalized_set(POLITE_WORDS);
 
     let tokens: Vec<&str> = cleaned
@@ -945,8 +1002,10 @@ pub fn parse_yes_no(text: &str) -> Option<bool> {
         return None;
     }
 
-    let yes = normalized_set(YES_WORDS);
-    let no = normalized_set(NO_WORDS);
+    let mut yes = normalized_set(YES_WORDS);
+    yes.extend(normalized_set(more::EXTRA_YES));
+    let mut no = normalized_set(NO_WORDS);
+    no.extend(normalized_set(more::EXTRA_NO));
 
     if tokens.iter().all(|t| yes.iter().any(|y| y == t)) {
         Some(true)
@@ -975,7 +1034,7 @@ mod tests {
         for l in ALL_LANGS {
             assert_eq!(Lang::from_code(l.code()), l);
         }
-        assert_eq!(Lang::from_code("hi"), Lang::Ur);
+        assert_eq!(Lang::from_code("xx"), Lang::Ur);
     }
 
     #[test]

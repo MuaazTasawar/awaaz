@@ -38,10 +38,39 @@ pub enum Action {
         title: String,
         assignee_name: String,
     },
+    /// A sale or purchase of goods: records the money and moves the stock.
+    Trade {
+        kind: TxKind,
+        amount_paisa: i64,
+        on_credit: bool,
+        party_name: Option<String>,
+        new_party: bool,
+        description: Option<String>,
+        item: ItemLine,
+    },
+    /// Add a product, restock, recount or write off.
+    AdjustStock {
+        mode: crate::nlp::intent::StockMode,
+        item: ItemLine,
+        /// Stock before the change, for the read-back (None for a new product).
+        current_milli: Option<i64>,
+    },
     AddEmployee {
         name: String,
         phone: String,
     },
+}
+
+/// One product line of a sale, purchase or stock change, already converted to the unit the
+/// product is counted in (grams become kg, dozens become pieces).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemLine {
+    pub name: String,
+    /// True when the product does not exist yet and will be created.
+    pub new_item: bool,
+    /// Thousandths of `unit`: 2.5 kg is 2500.
+    pub quantity_milli: i64,
+    pub unit: String,
 }
 
 /// What the bot is waiting for from this user.

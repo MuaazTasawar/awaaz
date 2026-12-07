@@ -17,8 +17,8 @@ services:
       timeout: 5s
       retries: 10
 
-  # The app service needs the Dockerfile from Phase 8.
-  # Until then, run only the database:  docker compose up -d db
+  # Start everything:           docker compose up -d
+  # Start only the database:    docker compose up -d db   (when running the app with cargo run)
   app:
     build: .
     container_name: awaaz-app
@@ -29,10 +29,13 @@ services:
     env_file:
       - .env
     environment:
+      # Inside Docker the database is reached by its service name, not localhost.
       DATABASE_URL: postgres://awaaz:awaaz@db:5432/awaaz
-      BIND_ADDR: 0.0.0.0:8080
+      BIND_ADDR: 0.0.0.0:8090
+      # info level never prints what people said; debug does.
+      RUST_LOG: info,awaaz=info
     ports:
-      - "8080:8080"
+      - "8090:8090"
 
 volumes:
   awaaz_pgdata:
